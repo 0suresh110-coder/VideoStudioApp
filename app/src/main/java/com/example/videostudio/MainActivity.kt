@@ -1,9 +1,16 @@
 package com.example.videostudio
 
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Bundle
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.view.View
 import android.widget.Button
+import android.widget.ImageView
 import android.widget.MediaController
 import android.widget.TextView
 import android.widget.Toast
@@ -18,22 +25,60 @@ import java.io.File
 class MainActivity : AppCompatActivity() {
 
     private lateinit var videoPreview: VideoView
+    private lateinit var imgBgPreview: ImageView
     private lateinit var txtStatus: TextView
+    private lateinit var btnRemoveBg: Button
     private lateinit var adManager: AdManager
     private lateinit var editorHelper: VideoEditorHelper
+    private lateinit var bgRemoverHelper: BgRemoverHelper
 
     private var selectedVideoUri: Uri? = null
     private var selectedAudioUri: Uri? = null
+    private var isBgRemovalActive = false
+
+    private val handler = Handler(Looper.getMainLooper())
+    private var retriever: MediaMetadataRetriever? = null
+
+    private val frameRunnable = object : Runnable {
+        override fun run() {
+            if (isBgRemovalActive && videoPreview.isPlaying) {
+                try {
+                    val currentPosUs = videoPreview.currentPosition * 1000L
+                    val rawFrame = retriever?.getFrameAtTime(currentPosUs, MediaMetadataRetriever.OPTION_CLOSEST)
+                    if (rawFrame != null) {
+                        val scaled = Bitmap.createScaledBitmap(rawFrame, 360, (360 * rawFrame.height / rawFrame.width), true)
+                        bgRemoverHelper.removeBackground(scaled, Color.GREEN) { processedBitmap ->
+                            runOnUiThread {
+                                if (isBgRemovalActive) {
+                                    imgBgPreview.setImageBitmap(processedBitmap)
+                                }
+                            }
+                        }
+                    }
+                } catch (_: Exception) { }
+                handler.postDelayed(this, 120)
+            }
+        }
+    }
 
     private val pickVideo = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) {
             selectedVideoUri = uri
+            isBgRemovalActive = false
+            imgBgPreview.visibility = View.GONE
+            btnRemoveBg.text = "Remove BG"
             txtStatus.text = "Video load ho raha hai..."
-            
+
+            try {
+                retriever?.release()
+                retriever = MediaMetadataRetriever()
+                retriever?.setDataSource(this, uri)
+            } catch (_: Exception) { }
+
             videoPreview.setZOrderMediaOverlay(true)
             videoPreview.setVideoURI(uri)
             videoPreview.requestFocus()
-            
+
             videoPreview.setOnPreparedListener { mediaPlayer ->
                 mediaPlayer.isLooping = true
                 videoPreview.start()
@@ -65,11 +110,13 @@ class MainActivity : AppCompatActivity() {
         adManager = AdManager(this)
         adManager.loadRewardedAd()
         editorHelper = VideoEditorHelper(this)
+        bgRemoverHelper = BgRemoverHelper()
 
         videoPreview = findViewById(R.id.videoPreview)
+        imgBgPreview = findViewById(R.id.imgBgPreview)
         txtStatus = findViewById(R.id.txtStatus)
+        btnRemoveBg = findViewById(R.id.btnRemoveBg)
 
-        // Video par Play/Pause controls lagane ke liye
         val mediaController = MediaController(this)
         mediaController.setAnchorView(videoPreview)
         videoPreview.setMediaController(mediaController)
@@ -78,13 +125,25 @@ class MainActivity : AppCompatActivity() {
             pickVideo.launch("video/*")
         }
 
-        findViewById<Button>(R.id.btnRemoveBg).setOnClickListener {
+        btnRemoveBg.setOnClickListener {
             if (selectedVideoUri == null) {
                 Toast.makeText(this, "Pehle video chunein", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
-            txtStatus.text = "AI Background Removal ready (Green Screen mode)"
-            Toast.makeText(this, "AI Segmentation Active!", Toast.LENGTH_SHORT).show()
+
+            isBgRemovalActive = !isBgRemovalActive
+            if (isBgRemovalActive) {
+                imgBgPreview.visibility = View.VISIBLE
+                btnRemoveBg.text = "Stop BG"
+                txtStatus.text = "AI Background Removal Chalu Hai!"
+                if (!videoPreview.isPlaying) videoPreview.start()
+                handler.post(frameRunnable)
+            } else {
+                handler.removeCallbacks(frameRunnable)
+                imgBgPreview.visibility = View.GONE
+                btnRemoveBg.text = "Remove BG"
+                txtStatus.text = "Original Video Mode"
+            }
         }
 
         findViewById<Button>(R.id.btnTrimVideo).setOnClickListener {
@@ -125,5 +184,11 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        handler.removeCallbacks(frameRunnable)
+        retriever?.release()
     }
 }
