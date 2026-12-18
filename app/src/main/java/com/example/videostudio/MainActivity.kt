@@ -4,6 +4,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Environment
 import android.widget.Button
+import android.widget.MediaController
 import android.widget.TextView
 import android.widget.Toast
 import android.widget.VideoView
@@ -27,9 +28,22 @@ class MainActivity : AppCompatActivity() {
     private val pickVideo = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) {
             selectedVideoUri = uri
+            txtStatus.text = "Video load ho raha hai..."
+            
+            videoPreview.setZOrderMediaOverlay(true)
             videoPreview.setVideoURI(uri)
-            videoPreview.start()
-            txtStatus.text = "Video select ho gaya!"
+            videoPreview.requestFocus()
+            
+            videoPreview.setOnPreparedListener { mediaPlayer ->
+                mediaPlayer.isLooping = true
+                videoPreview.start()
+                txtStatus.text = "Video chal raha hai!"
+            }
+
+            videoPreview.setOnErrorListener { _, _, _ ->
+                txtStatus.text = "Video play karne mein samasya aayi!"
+                true
+            }
         }
     }
 
@@ -54,6 +68,11 @@ class MainActivity : AppCompatActivity() {
 
         videoPreview = findViewById(R.id.videoPreview)
         txtStatus = findViewById(R.id.txtStatus)
+
+        // Video par Play/Pause controls lagane ke liye
+        val mediaController = MediaController(this)
+        mediaController.setAnchorView(videoPreview)
+        videoPreview.setMediaController(mediaController)
 
         findViewById<Button>(R.id.btnSelectVideo).setOnClickListener {
             pickVideo.launch("video/*")
