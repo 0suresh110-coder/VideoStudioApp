@@ -26,6 +26,7 @@ object BgRemoverHelper {
 
         val options = SelfieSegmenterOptions.Builder()
             .setDetectorMode(SelfieSegmenterOptions.STREAM_MODE)
+            .enableRawSizeMask()
             .build()
         val segmenter = Segmentation.getClient(options)
 
@@ -63,10 +64,10 @@ object BgRemoverHelper {
         }
 
         val mime = "video/avc"
-        val fps = 15
+        val fps = 20
         val format = MediaFormat.createVideoFormat(mime, targetWidth, targetHeight).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-            setInteger(MediaFormat.KEY_BIT_RATE, 2500000)
+            setInteger(MediaFormat.KEY_BIT_RATE, 3000000)
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
         }
@@ -89,6 +90,7 @@ object BgRemoverHelper {
         val personBitmap = Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888)
         val resultBitmap = Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888)
         val resultCanvas = Canvas(resultBitmap)
+        val smoothPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
 
         try {
             for (i in 0 until totalFrames) {
@@ -123,12 +125,19 @@ object BgRemoverHelper {
                         val maskX = (x * mW) / targetWidth
                         val confidence = maskFloats[maskRowOffset + maskX]
                         val idx = rowOffset + x
-                        personPixels[idx] = if (confidence > 0.5f) fgPixels[idx] else Color.TRANSPARENT
+                        if (confidence >= 0.75f) {
+                            personPixels[idx] = fgPixels[idx]
+                        } else if (confidence > 0.25f) {
+                            val alpha = (((confidence - 0.25f) / 0.50f) * 255).toInt().coerceIn(0, 255)
+                            personPixels[idx] = (fgPixels[idx] and 0x00FFFFFF) or (alpha shl 24)
+                        } else {
+                            personPixels[idx] = Color.TRANSPARENT
+                        }
                     }
                 }
 
                 personBitmap.setPixels(personPixels, 0, targetWidth, 0, 0, targetWidth, targetHeight)
-                resultCanvas.drawBitmap(personBitmap, 0f, 0f, null)
+                resultCanvas.drawBitmap(personBitmap, 0f, 0f, smoothPaint)
 
                 val canvas = inputSurface.lockCanvas(null)
                 canvas.drawBitmap(resultBitmap, 0f, 0f, null)
@@ -161,7 +170,7 @@ object BgRemoverHelper {
         }
 
         onProgress(98)
-        val merged = mergeAudioWithVideo(context, inputUri, tempVideoFile, finalOutputFile)
+        val merged = mergeAudioWithVideo(context, inputUri, tempVideoFile, finalOutputFile, durationMs * 1000L)
         onProgress(100)
 
         return if (merged && finalOutputFile.exists() && finalOutputFile.length() > 0) {
@@ -176,7 +185,8 @@ object BgRemoverHelper {
         context: Context,
         originalAudioUri: Uri,
         processedVideoFile: File,
-        outputFile: File
+        outputFile: File,
+        targetDurationUs: Long
     ): Boolean {
         val videoExtractor = MediaExtractor()
         val audioExtractor = MediaExtractor()
@@ -216,83 +226,6 @@ object BgRemoverHelper {
 
             val buffer = ByteBuffer.allocate(1024 * 1024)
             val bufferInfo = MediaCodec.BufferInfo()
-            var maxVideoTimeUs = 0L
+            var lastVideoPts = -1L
 
             while (true) {
-                val sampleSize = videoExtractor.readSampleData(buffer, 0)
-                if (sampleSize < 0) break
-                bufferInfo.offset = 0
-                bufferInfo.size = sampleSize
-                bufferInfo.presentationTimeUs = videoExtractor.sampleTime
-                bufferInfo.flags = videoExtractor.sampleFlags
-                maxVideoTimeUs = maxOf(maxVideoTimeUs, bufferInfo.presentationTimeUs)
-                muxer.writeSampleData(muxVideoTrack, buffer, bufferInfo)
-                videoExtractor.advance()
-            }
-
-            while (true) {
-                val sampleSize = audioExtractor.readSampleData(buffer, 0)
-                if (sampleSize < 0) break
-                val sampleTime = audioExtractor.sampleTime
-                if (maxVideoTimeUs > 0 && sampleTime > maxVideoTimeUs) break
-                bufferInfo.offset = 0
-                bufferInfo.size = sampleSize
-                bufferInfo.presentationTimeUs = sampleTime
-                bufferInfo.flags = audioExtractor.sampleFlags
-                muxer.writeSampleData(muxAudioTrack, buffer, bufferInfo)
-                audioExtractor.advance()
-            }
-
-            true
-        } catch (e: Exception) {
-            e.printStackTrace()
-            false
-        } finally {
-            try { videoExtractor.release() } catch (e: Exception) {}
-            try { audioExtractor.release() } catch (e: Exception) {}
-            try { muxer?.stop() } catch (e: Exception) {}
-            try { muxer?.release() } catch (e: Exception) {}
-        }
-    }
-
-    private fun drainEncoder(
-        encoder: MediaCodec,
-        muxer: MediaMuxer,
-        bufferInfo: MediaCodec.BufferInfo,
-        endOfStream: Boolean,
-        fallbackTimeUs: Long,
-        getTrackIndex: () -> Int,
-        onFormatChanged: (Int) -> Unit
-    ) {
-        var safetyCounter = 0
-        while (safetyCounter < 100) {
-            safetyCounter++
-            val outputBufferIndex = encoder.dequeueOutputBuffer(bufferInfo, 10000)
-            if (outputBufferIndex == MediaCodec.INFO_TRY_AGAIN_LATER) {
-                if (!endOfStream) break
-            } else if (outputBufferIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                if (getTrackIndex() == -1) {
-                    val trackIndex = muxer.addTrack(encoder.outputFormat)
-                    onFormatChanged(trackIndex)
-                }
-            } else if (outputBufferIndex >= 0) {
-                val encodedData = encoder.getOutputBuffer(outputBufferIndex)
-                if (encodedData != null) {
-                    if (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
-                        bufferInfo.size = 0
-                    }
-                    if (bufferInfo.size > 0 && getTrackIndex() != -1) {
-                        encodedData.position(bufferInfo.offset)
-                        encodedData.limit(bufferInfo.offset + bufferInfo.size)
-                        if (bufferInfo.presentationTimeUs <= 0L) {
-                            bufferInfo.presentationTimeUs = fallbackTimeUs
-                        }
-                        muxer.writeSampleData(getTrackIndex(), encodedData, bufferInfo)
-                    }
-                }
-                encoder.releaseOutputBuffer(outputBufferIndex, false)
-                if (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) break
-            }
-        }
-    }
-}
