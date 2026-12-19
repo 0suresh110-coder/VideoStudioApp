@@ -1,21 +1,20 @@
 <?xml version="1.0" encoding="utf-8"?>
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:ads="http://schemas.android.com/apk/res-auto"
-    
+<LinearLayout xmlns:android="http://android.com"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:orientation="vertical"
     android:background="#121212"
-    android:padding="16dp">
+    android:padding="12dp">
 
     <TextView
-        android:layout_width="wrap_content"
+        android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:text="AI Video Studio"
         android:textColor="#FFFFFF"
-        android:textSize="22sp"
+        android:textSize="20sp"
         android:textStyle="bold"
-        android:layout_marginBottom="12dp" />
+        android:gravity="center"
+        android:paddingBottom="8dp" />
 
     <FrameLayout
         android:layout_width="match_parent"
@@ -24,89 +23,72 @@
         android:background="#000000">
 
         <VideoView
-            android:id="@+id/videoPreview"
+            android:id="@+id/videoView"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
             android:layout_gravity="center" />
 
-        <ImageView
-            android:id="@+id/imgBgPreview"
-            android:layout_width="match_parent"
-            android:layout_height="match_parent"
-            android:scaleType="fitCenter"
+        <ProgressBar
+            android:id="@+id/progressBar"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="center"
             android:visibility="gone" />
-
     </FrameLayout>
 
     <TextView
-        android:id="@+id/txtStatus"
+        android:id="@+id/tvStatus"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="Koi video chunein..."
+        android:text="पहले वीडियो चुनें"
         android:textColor="#BBBBBB"
+        android:textSize="14sp"
         android:gravity="center"
-        android:padding="8dp" />
-
-    <Button
-        android:id="@+id/btnSelectVideo"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:text="1. Gallery se Video Chunein"
-        android:layout_marginTop="6dp" />
+        android:padding="6dp" />
 
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="horizontal"
-        android:layout_marginTop="6dp">
+        android:weightSum="3"
+        android:layout_marginTop="4dp">
+
+        <Button
+            android:id="@+id/btnSelectVideo"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="VIDEO चुनें"
+            android:textSize="12sp"
+            android:layout_marginEnd="4dp" />
+
+        <Button
+            android:id="@+id/btnSelectBgPhoto"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="BG PHOTO"
+            android:textSize="12sp"
+            android:backgroundTint="#FF9800"
+            android:layout_marginEnd="4dp" />
 
         <Button
             android:id="@+id/btnRemoveBg"
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="1"
-            android:text="Remove BG"
-            android:layout_marginEnd="4dp" />
-
-        <Button
-            android:id="@+id/btnTrimVideo"
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:text="Trim (0-10s)"
-            android:layout_marginStart="4dp" />
+            android:text="BG हटाएं"
+            android:textSize="12sp"
+            android:backgroundTint="#4CAF50" />
     </LinearLayout>
 
-    <LinearLayout
+    <Button
+        android:id="@+id/btnSaveVideo"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:orientation="horizontal"
-        android:layout_marginTop="6dp">
-
-        <Button
-            android:id="@+id/btnAddMusic"
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:text="Add Music"
-            android:layout_marginEnd="4dp" />
-
-        <Button
-            android:id="@+id/btnExport"
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:backgroundTint="#4CAF50"
-            android:text="Export (Ad)"
-            android:layout_marginStart="4dp" />
-    </LinearLayout>
-
-    <com.google.android.gms.ads.AdView
-        android:id="@+id/adView"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="10dp"
-        ads:adSize="BANNER"
-        ads:adUnitId="ca-app-pub-3940256099942544/6300978111" />
+        android:text="गैलरी में SAVE करें"
+        android:backgroundTint="#2196F3"
+        android:layout_marginTop="6dp" />
 
 </LinearLayout>
+
