@@ -39,7 +39,6 @@ object BgRemoverHelper {
         var targetWidth = if (rotation == 90 || rotation == 270) rawHeight else rawWidth
         var targetHeight = if (rotation == 90 || rotation == 270) rawWidth else rawHeight
 
-        // तेज़ प्रोसेसिंग के लिए अधिकतम 720p पर स्केल करें और सम संख्या (even) रखें
         val maxDim = 720
         if (targetWidth > maxDim || targetHeight > maxDim) {
             val scale = maxDim.toFloat() / maxOf(targetWidth, targetHeight)
@@ -104,7 +103,6 @@ object BgRemoverHelper {
                 val inputImage = InputImage.fromBitmap(frameBitmap, 0)
                 val mask = Tasks.await(segmenter.process(inputImage))
 
-                // बैकग्राउंड और व्यक्ति को जोड़ना
                 if (customBgBitmap != null) {
                     resultCanvas.drawBitmap(customBgBitmap!!, 0f, 0f, null)
                 } else {
@@ -136,7 +134,7 @@ object BgRemoverHelper {
                 canvas.drawBitmap(resultBitmap, 0f, 0f, null)
                 inputSurface.unlockCanvasAndPost(canvas)
 
-                drainEncoder(encoder, muxer, bufferInfo, false, timeUs, { videoTrackIndex }, { idx ->
+                drainEncoder(encoder, muxer, bufferInfo, false, timeUs, { videoTrackIndex }, { idx: Int ->
                     videoTrackIndex = idx
                     muxer.start()
                     muxerStarted = true
@@ -146,23 +144,22 @@ object BgRemoverHelper {
             }
 
             encoder.signalEndOfInputStream()
-            drainEncoder(encoder, muxer, bufferInfo, true, totalFrames * frameIntervalUs, { videoTrackIndex }, { idx ->
+            drainEncoder(encoder, muxer, bufferInfo, true, totalFrames * frameIntervalUs, { videoTrackIndex }, { idx: Int ->
                 videoTrackIndex = idx
                 muxer.start()
                 muxerStarted = true
             })
         } finally {
-            try { encoder.stop() } catch (_: Exception) {}
-            try { encoder.release() } catch (_: Exception) {}
-            try { retriever.release() } catch (_: Exception) {}
-            try { segmenter.close() } catch (_: Exception) {}
+            try { encoder.stop() } catch (e: Exception) {}
+            try { encoder.release() } catch (e: Exception) {}
+            try { retriever.release() } catch (e: Exception) {}
+            try { segmenter.close() } catch (e: Exception) {}
             if (muxerStarted) {
-                try { muxer.stop() } catch (_: Exception) {}
+                try { muxer.stop() } catch (e: Exception) {}
             }
-            try { muxer.release() } catch (_: Exception) {}
+            try { muxer.release() } catch (e: Exception) {}
         }
 
-        // असली वीडियो की आवाज़ (Audio) जोड़ना
         onProgress(98)
         val merged = mergeAudioWithVideo(context, inputUri, tempVideoFile, finalOutputFile)
         onProgress(100)
@@ -229,3 +226,8 @@ object BgRemoverHelper {
                 bufferInfo.presentationTimeUs = videoExtractor.sampleTime
                 bufferInfo.flags = videoExtractor.sampleFlags
                 maxVideoTimeUs = maxOf(maxVideoTimeUs, bufferInfo.presentationTimeUs)
+                muxer.writeSampleData(muxVideoTrack, buffer, bufferInfo)
+                videoExtractor.advance()
+            }
+
+            while (true) {
