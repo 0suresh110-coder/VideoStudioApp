@@ -229,3 +229,90 @@ object BgRemoverHelper {
             var lastVideoPts = -1L
 
             while (true) {
+                val sampleSize = videoExtractor.readSampleData(buffer, 0)
+                if (sampleSize < 0) break
+                val pts = videoExtractor.sampleTime
+                if (pts <= lastVideoPts) {
+                    videoExtractor.advance()
+                    continue
+                }
+                lastVideoPts = pts
+                bufferInfo.offset = 0
+                bufferInfo.size = sampleSize
+                bufferInfo.presentationTimeUs = pts
+                bufferInfo.flags = videoExtractor.sampleFlags
+                muxer.writeSampleData(muxVideoTrack, buffer, bufferInfo)
+                videoExtractor.advance()
+            }
+
+            val maxAudioTime = if (lastVideoPts > 0) lastVideoPts else targetDurationUs
+            var lastAudioPts = -1L
+            while (true) {
+                val sampleSize = audioExtractor.readSampleData(buffer, 0)
+                if (sampleSize < 0) break
+                val sampleTime = audioExtractor.sampleTime
+                if (maxAudioTime > 0 && sampleTime > maxAudioTime) break
+                if (sampleTime <= lastAudioPts) {
+                    audioExtractor.advance()
+                    continue
+                }
+                lastAudioPts = sampleTime
+                bufferInfo.offset = 0
+                bufferInfo.size = sampleSize
+                bufferInfo.presentationTimeUs = sampleTime
+                bufferInfo.flags = audioExtractor.sampleFlags
+                muxer.writeSampleData(muxAudioTrack, buffer, bufferInfo)
+                audioExtractor.advance()
+            }
+
+            true
+        } catch (e: Exception) {
+            e.printStackTrace()
+            false
+        } finally {
+            try { videoExtractor.release() } catch (e: Exception) {}
+            try { audioExtractor.release() } catch (e: Exception) {}
+            try { muxer?.stop() } catch (e: Exception) {}
+            try { muxer?.release() } catch (e: Exception) {}
+        }
+    }
+
+    private fun drainEncoder(
+        encoder: MediaCodec,
+        muxer: MediaMuxer,
+        bufferInfo: MediaCodec.BufferInfo,
+        endOfStream: Boolean,
+        exactTimeUs: Long,
+        getTrackIndex: () -> Int,
+        onFormatChanged: (Int) -> Unit
+    ) {
+        var safetyCounter = 0
+        while (safetyCounter < 100) {
+            safetyCounter++
+            val outputBufferIndex = encoder.dequeueOutputBuffer(bufferInfo, 10000)
+            if (outputBufferIndex == MediaCodec.INFO_TRY_AGAIN_LATER) {
+                if (!endOfStream) break
+            } else if (outputBufferIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                if (getTrackIndex() == -1) {
+                    val trackIndex = muxer.addTrack(encoder.outputFormat)
+                    onFormatChanged(trackIndex)
+                }
+            } else if (outputBufferIndex >= 0) {
+                val encodedData = encoder.getOutputBuffer(outputBufferIndex)
+                if (encodedData != null) {
+                    if (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
+                        bufferInfo.size = 0
+                    }
+                    if (bufferInfo.size > 0 && getTrackIndex() != -1) {
+                        encodedData.position(bufferInfo.offset)
+                        encodedData.limit(bufferInfo.offset + bufferInfo.size)
+                        bufferInfo.presentationTimeUs = exactTimeUs
+                        muxer.writeSampleData(getTrackIndex(), encodedData, bufferInfo)
+                    }
+                }
+                encoder.releaseOutputBuffer(outputBufferIndex, false)
+                if (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) break
+            }
+        }
+    }
+}
