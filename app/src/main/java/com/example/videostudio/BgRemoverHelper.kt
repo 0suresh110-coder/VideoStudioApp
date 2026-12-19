@@ -1,14 +1,8 @@
-
 package com.example.videostudio
 
 import android.content.Context
 import android.graphics.*
-import android.media.MediaCodec
-import android.media.MediaCodecInfo
-import android.media.MediaExtractor
-import android.media.MediaFormat
-import android.media.MediaMetadataRetriever
-import android.media.MediaMuxer
+import android.media.*
 import android.net.Uri
 import android.view.Surface
 import com.google.android.gms.tasks.Tasks
@@ -27,7 +21,9 @@ object BgRemoverHelper {
         bgColor: Int = Color.GREEN,
         onProgress: (Int) -> Unit
     ): File {
-        val outputFile = File(context.cacheDir, "bg_removed_${System.currentTimeMillis()}.mp4")
+        val tempVideoFile = File(context.cacheDir, "temp_video_${System.currentTimeMillis()}.mp4")
+        val finalOutputFile = File(context.cacheDir, "bg_removed_${System.currentTimeMillis()}.mp4")
+
         val options = SelfieSegmenterOptions.Builder()
             .setDetectorMode(SelfieSegmenterOptions.STREAM_MODE)
             .build()
@@ -35,23 +31,32 @@ object BgRemoverHelper {
 
         val retriever = MediaMetadataRetriever()
         retriever.setDataSource(context, inputUri)
-        val width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toInt() ?: 720
-        val height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toInt() ?: 1280
+        val rawWidth = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toInt() ?: 720
+        val rawHeight = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toInt() ?: 1280
         val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLong() ?: 1000L
         val rotation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toInt() ?: 0
 
-        val finalWidth = if (rotation == 90 || rotation == 270) height else width
-        val finalHeight = if (rotation == 90 || rotation == 270) width else height
+        var targetWidth = if (rotation == 90 || rotation == 270) rawHeight else rawWidth
+        var targetHeight = if (rotation == 90 || rotation == 270) rawWidth else rawHeight
 
-        // बैकग्राउंड फोटो लोड करना (यदि चुनी गई हो)
+        // तेज़ प्रोसेसिंग के लिए अधिकतम 720p पर स्केल करें और सम संख्या (even) रखें
+        val maxDim = 720
+        if (targetWidth > maxDim || targetHeight > maxDim) {
+            val scale = maxDim.toFloat() / maxOf(targetWidth, targetHeight)
+            targetWidth = (targetWidth * scale).toInt()
+            targetHeight = (targetHeight * scale).toInt()
+        }
+        targetWidth -= targetWidth % 2
+        targetHeight -= targetHeight % 2
+
         var customBgBitmap: Bitmap? = null
         if (bgImageUri != null) {
             try {
-                val inputStream = context.contentResolver.openInputStream(bgImageUri)
-                val rawBitmap = BitmapFactory.decodeStream(inputStream)
-                inputStream?.close()
-                if (rawBitmap != null) {
-                    customBgBitmap = Bitmap.createScaledBitmap(rawBitmap, finalWidth, finalHeight, true)
+                context.contentResolver.openInputStream(bgImageUri)?.use { stream ->
+                    val decoded = BitmapFactory.decodeStream(stream)
+                    if (decoded != null) {
+                        customBgBitmap = Bitmap.createScaledBitmap(decoded, targetWidth, targetHeight, true)
+                    }
                 }
             } catch (e: Exception) {
                 e.printStackTrace()
@@ -59,10 +64,11 @@ object BgRemoverHelper {
         }
 
         val mime = "video/avc"
-        val format = MediaFormat.createVideoFormat(mime, finalWidth, finalHeight).apply {
+        val fps = 15
+        val format = MediaFormat.createVideoFormat(mime, targetWidth, targetHeight).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-            setInteger(MediaFormat.KEY_BIT_RATE, 3000000)
-            setInteger(MediaFormat.KEY_FRAME_RATE, 24)
+            setInteger(MediaFormat.KEY_BIT_RATE, 2500000)
+            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
         }
 
@@ -71,131 +77,155 @@ object BgRemoverHelper {
         val inputSurface: Surface = encoder.createInputSurface()
         encoder.start()
 
-        val muxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+        val muxer = MediaMuxer(tempVideoFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
         var videoTrackIndex = -1
         var muxerStarted = false
 
         val bufferInfo = MediaCodec.BufferInfo()
-        val fps = 24
         val frameIntervalUs = 1_000_000L / fps
         val totalFrames = ((durationMs * fps) / 1000).toInt().coerceAtLeast(1)
 
-        for (i in 0 until totalFrames) {
-            val timeUs = i * frameIntervalUs
-            val frameBitmap = retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST) ?: continue
+        val fgPixels = IntArray(targetWidth * targetHeight)
+        val personPixels = IntArray(targetWidth * targetHeight)
+        val personBitmap = Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888)
+        val resultBitmap = Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888)
+        val resultCanvas = Canvas(resultBitmap)
 
-            val inputImage = InputImage.fromBitmap(frameBitmap, 0)
-            val mask = Tasks.await(segmenter.process(inputImage))
+        try {
+            for (i in 0 until totalFrames) {
+                val timeUs = i * frameIntervalUs
+                val rawFrame = retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST) ?: continue
+                val frameBitmap = if (rawFrame.width != targetWidth || rawFrame.height != targetHeight) {
+                    Bitmap.createScaledBitmap(rawFrame, targetWidth, targetHeight, true)
+                } else {
+                    rawFrame
+                }
 
-            val resultBitmap = applyBackground(frameBitmap, mask.buffer, mask.width, mask.height, customBgBitmap, bgColor)
+                val inputImage = InputImage.fromBitmap(frameBitmap, 0)
+                val mask = Tasks.await(segmenter.process(inputImage))
 
-            val canvas = inputSurface.lockCanvas(null)
-            canvas.drawBitmap(resultBitmap, 0f, 0f, null)
-            inputSurface.unlockCanvasAndPost(canvas)
+                // बैकग्राउंड और व्यक्ति को जोड़ना
+                if (customBgBitmap != null) {
+                    resultCanvas.drawBitmap(customBgBitmap!!, 0f, 0f, null)
+                } else {
+                    resultCanvas.drawColor(bgColor)
+                }
 
-            drainEncoder(encoder, muxer, bufferInfo, false, timeUs) { trackIdx ->
-                if (!muxerStarted) {
-                    videoTrackIndex = trackIdx
+                frameBitmap.getPixels(fgPixels, 0, targetWidth, 0, 0, targetWidth, targetHeight)
+                mask.buffer.rewind()
+                val maskFloats = FloatArray(mask.width * mask.height)
+                mask.buffer.asFloatBuffer().get(maskFloats)
+
+                val mW = mask.width
+                val mH = mask.height
+                for (y in 0 until targetHeight) {
+                    val maskRowOffset = ((y * mH) / targetHeight) * mW
+                    val rowOffset = y * targetWidth
+                    for (x in 0 until targetWidth) {
+                        val maskX = (x * mW) / targetWidth
+                        val confidence = maskFloats[maskRowOffset + maskX]
+                        val idx = rowOffset + x
+                        personPixels[idx] = if (confidence > 0.5f) fgPixels[idx] else Color.TRANSPARENT
+                    }
+                }
+
+                personBitmap.setPixels(personPixels, 0, targetWidth, 0, 0, targetWidth, targetHeight)
+                resultCanvas.drawBitmap(personBitmap, 0f, 0f, null)
+
+                val canvas = inputSurface.lockCanvas(null)
+                canvas.drawBitmap(resultBitmap, 0f, 0f, null)
+                inputSurface.unlockCanvasAndPost(canvas)
+
+                drainEncoder(encoder, muxer, bufferInfo, false, timeUs, { videoTrackIndex }, { idx ->
+                    videoTrackIndex = idx
                     muxer.start()
                     muxerStarted = true
-                }
+                })
+
+                onProgress(((i + 1) * 95) / totalFrames)
             }
 
-            onProgress(((i + 1) * 100) / totalFrames)
+            encoder.signalEndOfInputStream()
+            drainEncoder(encoder, muxer, bufferInfo, true, totalFrames * frameIntervalUs, { videoTrackIndex }, { idx ->
+                videoTrackIndex = idx
+                muxer.start()
+                muxerStarted = true
+            })
+        } finally {
+            try { encoder.stop() } catch (_: Exception) {}
+            try { encoder.release() } catch (_: Exception) {}
+            try { retriever.release() } catch (_: Exception) {}
+            try { segmenter.close() } catch (_: Exception) {}
+            if (muxerStarted) {
+                try { muxer.stop() } catch (_: Exception) {}
+            }
+            try { muxer.release() } catch (_: Exception) {}
         }
 
-        encoder.signalEndOfInputStream()
-        drainEncoder(encoder, muxer, bufferInfo, true, 0L) { }
+        // असली वीडियो की आवाज़ (Audio) जोड़ना
+        onProgress(98)
+        val merged = mergeAudioWithVideo(context, inputUri, tempVideoFile, finalOutputFile)
+        onProgress(100)
 
-        encoder.stop()
-        encoder.release()
-        retriever.release()
-        segmenter.close()
-        if (muxerStarted) {
-            muxer.stop()
-        }
-        muxer.release()
-
-        return outputFile
-    }
-
-    private fun applyBackground(
-        fgBitmap: Bitmap,
-        maskBuffer: ByteBuffer,
-        maskWidth: Int,
-        maskHeight: Int,
-        bgBitmap: Bitmap?,
-        bgColor: Int
-    ): Bitmap {
-        val w = fgBitmap.width
-        val h = fgBitmap.height
-        val result = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(result)
-
-        if (bgBitmap != null) {
-            canvas.drawBitmap(bgBitmap, 0f, 0f, null)
+        return if (merged && finalOutputFile.exists() && finalOutputFile.length() > 0) {
+            tempVideoFile.delete()
+            finalOutputFile
         } else {
-            canvas.drawColor(bgColor)
-        }
-
-        val fgPixels = IntArray(w * h)
-        fgBitmap.getPixels(fgPixels, 0, w, 0, 0, w, h)
-
-        val personBitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        val personPixels = IntArray(w * h)
-
-        maskBuffer.rewind()
-        val maskFloats = FloatArray(maskWidth * maskHeight)
-        maskBuffer.asFloatBuffer().get(maskFloats)
-
-        for (y in 0 until h) {
-            val maskY = (y * maskHeight) / h
-            for (x in 0 until w) {
-                val maskX = (x * maskWidth) / w
-                val confidence = maskFloats[maskY * maskWidth + maskX]
-                val idx = y * w + x
-                if (confidence > 0.5f) {
-                    personPixels[idx] = fgPixels[idx]
-                } else {
-                    personPixels[idx] = Color.TRANSPARENT
-                }
-            }
-        }
-
-        personBitmap.setPixels(personPixels, 0, w, 0, 0, w, h)
-        canvas.drawBitmap(personBitmap, 0f, 0f, null)
-        return result
-    }
-
-    private fun drainEncoder(
-        encoder: MediaCodec,
-        muxer: MediaMuxer,
-        bufferInfo: MediaCodec.BufferInfo,
-        endOfStream: Boolean,
-        presentationTimeUs: Long,
-        onFormatChanged: (Int) -> Unit
-    ) {
-        while (true) {
-            val outputBufferIndex = encoder.dequeueOutputBuffer(bufferInfo, 10000)
-            if (outputBufferIndex == MediaCodec.INFO_TRY_AGAIN_LATER) {
-                if (!endOfStream) break
-            } else if (outputBufferIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                val trackIndex = muxer.addTrack(encoder.outputFormat)
-                onFormatChanged(trackIndex)
-            } else if (outputBufferIndex >= 0) {
-                val encodedData = encoder.getOutputBuffer(outputBufferIndex) ?: continue
-                if (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
-                    bufferInfo.size = 0
-                }
-                if (bufferInfo.size != 0) {
-                    encodedData.position(bufferInfo.offset)
-                    encodedData.limit(bufferInfo.offset + bufferInfo.size)
-                    bufferInfo.presentationTimeUs = presentationTimeUs
-                    muxer.writeSampleData(0, encodedData, bufferInfo)
-                }
-                encoder.releaseOutputBuffer(outputBufferIndex, false)
-                if (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) break
-            }
+            tempVideoFile
         }
     }
-}
+
+    private fun mergeAudioWithVideo(
+        context: Context,
+        originalAudioUri: Uri,
+        processedVideoFile: File,
+        outputFile: File
+    ): Boolean {
+        val videoExtractor = MediaExtractor()
+        val audioExtractor = MediaExtractor()
+        var muxer: MediaMuxer? = null
+
+        return try {
+            videoExtractor.setDataSource(processedVideoFile.absolutePath)
+            audioExtractor.setDataSource(context, originalAudioUri, null)
+
+            var videoTrack = -1
+            for (i in 0 until videoExtractor.trackCount) {
+                val fmt = videoExtractor.getTrackFormat(i)
+                if (fmt.getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true) {
+                    videoTrack = i
+                    break
+                }
+            }
+
+            var audioTrack = -1
+            for (i in 0 until audioExtractor.trackCount) {
+                val fmt = audioExtractor.getTrackFormat(i)
+                if (fmt.getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true) {
+                    audioTrack = i
+                    break
+                }
+            }
+
+            if (videoTrack == -1 || audioTrack == -1) return false
+
+            videoExtractor.selectTrack(videoTrack)
+            audioExtractor.selectTrack(audioTrack)
+
+            muxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            val muxVideoTrack = muxer.addTrack(videoExtractor.getTrackFormat(videoTrack))
+            val muxAudioTrack = muxer.addTrack(audioExtractor.getTrackFormat(audioTrack))
+            muxer.start()
+
+            val buffer = ByteBuffer.allocate(1024 * 1024)
+            val bufferInfo = MediaCodec.BufferInfo()
+            var maxVideoTimeUs = 0L
+
+            while (true) {
+                val sampleSize = videoExtractor.readSampleData(buffer, 0)
+                if (sampleSize < 0) break
+                bufferInfo.offset = 0
+                bufferInfo.size = sampleSize
+                bufferInfo.presentationTimeUs = videoExtractor.sampleTime
+                bufferInfo.flags = videoExtractor.sampleFlags
+                maxVideoTimeUs = maxOf(maxVideoTimeUs, bufferInfo.presentationTimeUs)
