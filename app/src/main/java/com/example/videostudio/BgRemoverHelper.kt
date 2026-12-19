@@ -179,3 +179,138 @@ object BgRemoverHelper {
             tempVideoFile
         }
     }
+    private fun mergeAudioWithVideo(
+        context: Context,
+        originalAudioUri: Uri,
+        processedVideoFile: File,
+        outputFile: File,
+        targetDurationUs: Long
+    ): Boolean {
+        val videoExtractor = MediaExtractor()
+        val audioExtractor = MediaExtractor()
+        var muxer: MediaMuxer? = null
+
+        return try {
+            videoExtractor.setDataSource(processedVideoFile.absolutePath)
+            audioExtractor.setDataSource(context, originalAudioUri, null)
+
+            var videoTrack = -1
+            for (i in 0 until videoExtractor.trackCount) {
+                val fmt = videoExtractor.getTrackFormat(i)
+                if (fmt.getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true) {
+                    videoTrack = i
+                    break
+                }
+            }
+
+            var audioTrack = -1
+            for (i in 0 until audioExtractor.trackCount) {
+                val fmt = audioExtractor.getTrackFormat(i)
+                if (fmt.getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true) {
+                    audioTrack = i
+                    break
+                }
+            }
+
+            if (videoTrack == -1 || audioTrack == -1) return false
+
+            videoExtractor.selectTrack(videoTrack)
+            audioExtractor.selectTrack(audioTrack)
+
+            muxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            val muxVideoTrack = muxer.addTrack(videoExtractor.getTrackFormat(videoTrack))
+            val muxAudioTrack = muxer.addTrack(audioExtractor.getTrackFormat(audioTrack))
+            muxer.start()
+
+            val buffer = ByteBuffer.allocate(1024 * 1024)
+            val bufferInfo = MediaCodec.BufferInfo()
+            var lastVideoPts = -1L
+
+            while (true) {
+                val sampleSize = videoExtractor.readSampleData(buffer, 0)
+                if (sampleSize < 0) break
+                val pts = videoExtractor.sampleTime
+                if (pts <= lastVideoPts) {
+                    videoExtractor.advance()
+                    continue
+                }
+                lastVideoPts = pts
+                bufferInfo.offset = 0
+                bufferInfo.size = sampleSize
+                bufferInfo.presentationTimeUs = pts
+                bufferInfo.flags = videoExtractor.sampleFlags
+                muxer.writeSampleData(muxVideoTrack, buffer, bufferInfo)
+                videoExtractor.advance()
+            }
+
+            val maxAudioTime = if (lastVideoPts > 0) lastVideoPts else targetDurationUs
+            var lastAudioPts = -1L
+            while (true) {
+                val sampleSize = audioExtractor.readSampleData(buffer, 0)
+                if (sampleSize < 0) break
+                val sampleTime = audioExtractor.sampleTime
+                if (maxAudioTime > 0 && sampleTime > maxAudioTime) break
+                if (sampleTime <= lastAudioPts) {
+                    audioExtractor.advance()
+                    continue
+                }
+                lastAudioPts = sampleTime
+                bufferInfo.offset = 0
+                bufferInfo.size = sampleSize
+                bufferInfo.presentationTimeUs = sampleTime
+                bufferInfo.flags = audioExtractor.sampleFlags
+                muxer.writeSampleData(muxAudioTrack, buffer, bufferInfo)
+                audioExtractor.advance()
+            }
+
+            true
+        } catch (e: Exception) {
+            e.printStackTrace()
+            false
+        } finally {
+            try { videoExtractor.release() } catch (e: Exception) {}
+            try { audioExtractor.release() } catch (e: Exception) {}
+            try { muxer?.stop() } catch (e: Exception) {}
+            try { muxer?.release() } catch (e: Exception) {}
+        }
+    }
+
+    private fun drainEncoder(
+        encoder: MediaCodec,
+        muxer: MediaMuxer,
+        bufferInfo: MediaCodec.BufferInfo,
+        endOfStream: Boolean,
+        exactTimeUs: Long,
+        getTrackIndex: () -> Int,
+        onFormatChanged: (Int) -> Unit
+    ) {
+        var safetyCounter = 0
+        while (safetyCounter < 100) {
+            safetyCounter++
+            val outputBufferIndex = encoder.dequeueOutputBuffer(bufferInfo, 10000)
+            if (outputBufferIndex == MediaCodec.INFO_TRY_AGAIN_LATER) {
+                if (!endOfStream) break
+            } else if (outputBufferIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                if (getTrackIndex() == -1) {
+                    val trackIndex = muxer.addTrack(encoder.outputFormat)
+                    onFormatChanged(trackIndex)
+                }
+            } else if (outputBufferIndex >= 0) {
+                val encodedData = encoder.getOutputBuffer(outputBufferIndex)
+                if (encodedData != null) {
+                    if (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
+                        bufferInfo.size = 0
+                    }
+                    if (bufferInfo.size > 0 && getTrackIndex() != -1) {
+                        encodedData.position(bufferInfo.offset)
+                        encodedData.limit(bufferInfo.offset + bufferInfo.size)
+                        bufferInfo.presentationTimeUs = exactTimeUs
+                        muxer.writeSampleData(getTrackIndex(), encodedData, bufferInfo)
+                    }
+                }
+                encoder.releaseOutputBuffer(outputBufferIndex, false)
+                if (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) break
+            }
+        }
+    }
+}
